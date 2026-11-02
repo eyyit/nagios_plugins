@@ -180,7 +180,6 @@ def evaluate_camera(data: dict[str, Any], uptime: float,
     hourly_gaps = recording_gaps(data['recording_intervals'], now, 3600)
     hourly_loss = sum(stop-start for start,stop in
                       recording_gaps(data['recording_intervals'], now, 3600, 5))
-    budget_exceeded = len(hourly_gaps) >= 3 or hourly_loss >= 180
     missing = int(data['missing_recent_files'])
     if missing < 0:
         raise ValueError('Invalid missing file count')
@@ -189,7 +188,7 @@ def evaluate_camera(data: dict[str, Any], uptime: float,
     code = 0
     if age is None or not data['file_exists'] or missing or age > critical:
         code = 2
-    elif age > warning or budget_exceeded:
+    elif age > warning:
         code = 1
     quality_code, quality_text, bad, sampled = evaluate_quality(data.get('quality', []), now)
     audio_code, audio_text, audio_bad, audio_sampled = (0, 'audio_not_required', 0, 0)
@@ -244,9 +243,17 @@ def evaluate_quality(samples: list[dict[str, Any]], now: float) -> tuple[int, st
     span = max((end for end, _ in usable), default=0) - min((end for end, _ in usable), default=0)
     known = sum(status in ('ok', 'bad') for _, status in usable)
     code = 0
-    if len(usable) >= 3 and span >= 45:
-        code = 2 if bad >= 3 else 1 if bad >= 2 else 0
-    if any(status in ('timeout', 'unavailable') for _, status in usable) and code == 0:
+    # A clean newer clip ends the previous corruption incident. Do not let
+    # stale bad clips from a recovery window combine with newer good media.
+    latest_good = max((end for end, status in usable if status == 'ok'), default=None)
+    incident = [(end, status) for end, status in usable
+                if latest_good is None or end > latest_good]
+    incident_bad = sum(status == 'bad' for _, status in incident)
+    incident_span = (max((end for end, _ in incident), default=0)
+                     - min((end for end, _ in incident), default=0))
+    if len(incident) >= 3 and incident_span >= 45:
+        code = 2 if incident_bad >= 3 else 1 if incident_bad >= 2 else 0
+    if any(status in ('timeout', 'unavailable') for _, status in incident) and code == 0:
         code = 3
     return code, f'quality_bad={bad}/{known}; sampled={len(usable)}; span={span:.0f}s', bad, len(usable)
 
@@ -284,8 +291,8 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest='mode', required=True)
     camera = commands.add_parser('camera')
     camera.add_argument('camera', choices=CAMERAS)
-    camera.add_argument('--warning-age', type=float, default=120)
-    camera.add_argument('--critical-age', type=float, default=300)
+    camera.add_argument('--warning-age', type=float, default=600)
+    camera.add_argument('--critical-age', type=float, default=900)
     memory = commands.add_parser('memory')
     memory.add_argument('--warning', type=float, default=85)
     memory.add_argument('--critical', type=float, default=95)

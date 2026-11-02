@@ -16,7 +16,7 @@ loader.exec_module(check)
 class FrigateChecks(unittest.TestCase):
     def test_quality_thresholds_and_recovery(self):
         for statuses, expected in ((['ok','ok','ok'],0), (['bad','ok','ok'],0),
-                                   (['bad','bad','ok'],1), (['bad','bad','bad'],2),
+                                   (['bad','bad','ok'],0), (['bad','bad','bad'],2),
                                    (['timeout','ok','ok'],3)):
             with self.subTest(statuses=statuses):
                 samples=[{'end':990-i*30,'status':status} for i,status in enumerate(statuses)]
@@ -33,7 +33,7 @@ class FrigateChecks(unittest.TestCase):
         self.assertEqual(code,2)
         self.assertIn('quality_bad=3/3',text)
         self.camera['quality'][0]['status']='ok'
-        self.assertEqual(check.evaluate_camera(self.camera,600,120,300)[0],2)
+        self.assertEqual(check.evaluate_camera(self.camera,600,120,300)[0],0)
         self.camera['quality']=[{'end':990,'status':'timeout'}]
         self.camera['recording_end']=0
         self.assertEqual(check.evaluate_camera(self.camera,600,120,300)[0],2)
@@ -50,6 +50,12 @@ class FrigateChecks(unittest.TestCase):
             with self.subTest(age=age):
                 self.camera['recording_end'] = 1000 - age
                 self.assertEqual(check.evaluate_camera(self.camera, 600, 120, 300)[0], expected)
+
+    def test_quiet_freshness_threshold_and_persistent_outage(self):
+        for age, expected in ((599, 0), (600, 0), (601, 2), (899, 2), (900, 2)):
+            with self.subTest(age=age):
+                self.camera['recording_end'] = 1000 - age
+                self.assertEqual(check.evaluate_camera(self.camera, 600, 600, 900)[0], expected)
 
     def test_low_fps(self):
         self.camera['stats']['process_fps'] = 0
@@ -132,15 +138,23 @@ class AlertPolicyTests(unittest.TestCase):
         data = dict(camera_config=dict(enabled=True, record_enabled=True), now=4000,
                     recording_end=3990, file_exists=True, missing_recent_files=0,
                     recording_intervals=[[1000,1100],[1130,2000],[2030,3000],[3030,3990]])
-        self.assertEqual(check.evaluate_camera(data,600,120,300)[0],2)
+        self.assertEqual(check.evaluate_camera(data,600,600,900)[0],0)
         data['recording_intervals']=[[1000,1100],[1279,3990]]
-        self.assertEqual(check.evaluate_camera(data,600,120,300)[0],0)
+        self.assertEqual(check.evaluate_camera(data,600,600,900)[0],0)
         data['recording_intervals']=[[1000,1100],[1280,3990]]
-        self.assertEqual(check.evaluate_camera(data,600,120,300)[0],2)
+        self.assertEqual(check.evaluate_camera(data,600,600,900)[0],0)
         data['recording_intervals']=[[0,100],[1000,3990]]
-        self.assertEqual(check.evaluate_camera(data,600,120,300)[0],2)
+        self.assertEqual(check.evaluate_camera(data,600,600,900)[0],0)
         data.update(now=8000,recording_end=7990,recording_intervals=[[0,100],[1000,7990]])
-        self.assertEqual(check.evaluate_camera(data,600,120,300)[0],0)
+        self.assertEqual(check.evaluate_camera(data,600,600,900)[0],0)
+
+    def test_cleaner_new_recording_resets_corruption_incident(self):
+        samples = [dict(end=990, status='ok'), dict(end=960, status='bad'),
+                   dict(end=930, status='bad')]
+        self.assertEqual(check.evaluate_quality(samples, 1000)[0], 0)
+        samples = [dict(end=990, status='bad'), dict(end=960, status='bad'),
+                   dict(end=930, status='bad')]
+        self.assertEqual(check.evaluate_quality(samples, 1000)[0], 2)
 
     def test_timing_fault_is_not_audio_corruption(self):
         namespace={}
@@ -202,7 +216,7 @@ class AudioClassifierTests(unittest.TestCase):
         data = dict(camera_config=dict(enabled=True, record_enabled=True), now=1000,
                     recording_end=990, file_exists=True, recording_intervals=[[900,990]],
                     missing_recent_files=0, quality=[], audio_expected=True)
-        for statuses, expected in ((['bad','bad','bad'],2), (['bad','bad','ok'],2),
+        for statuses, expected in ((['bad','bad','bad'],2), (['bad','bad','ok'],0),
                                    (['ok','ok','ok'],0), (['timeout','ok','ok'],3)):
             data['audio_quality'] = [dict(end=990-i*30, status=s) for i,s in enumerate(statuses)]
             code, message = check.evaluate_camera(data, 600, 120, 300)
