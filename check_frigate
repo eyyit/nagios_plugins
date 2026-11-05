@@ -6,8 +6,11 @@ import argparse
 import datetime
 import json
 import math
+import os
+import pathlib
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -73,13 +76,29 @@ def audio_details(streams: list[dict]) -> tuple[str, str]:
  return 'ok', 'bad'
 '''
 DIAGNOSTIC = QUALITY_CLASSIFIER + AUDIO_CLASSIFIER + AUDIO_DETAILS + r'''
-import contextlib,json,pathlib,sqlite3,subprocess,sys,time,urllib.request
+import contextlib,json,math,pathlib,sqlite3,subprocess,sys,time,urllib.request
 mode,camera=sys.argv[1:3]
 if mode == 'memory':
  p=pathlib.Path('/sys/fs/cgroup')
  def pairs(name):
   return dict((k,int(v)) for k,v in (line.split() for line in (p/name).read_text().splitlines()))
- print(json.dumps({'current':int((p/'memory.current').read_text()),'limit':int((p/'memory.max').read_text()),'stat':pairs('memory.stat'),'events':pairs('memory.events')}))
+ pressure={}
+ for line in (p/'memory.pressure').read_text().splitlines():
+  fields=line.split()
+  if fields and fields[0]=='full':
+   pressure=dict((key,float(value)) for key,value in
+                 (field.split('=',1) for field in fields[1:]))
+ if not all(math.isfinite(pressure[key]) for key in
+            ('avg10','avg60','avg300','total')):
+  raise ValueError('invalid memory pressure')
+ if any(pressure[key]<0 for key in ('avg10','avg60','avg300','total')) or any(
+     pressure[key]>100 for key in ('avg10','avg60','avg300')):
+  raise ValueError('negative memory pressure')
+ print(json.dumps({'current':int((p/'memory.current').read_text()),
+  'limit':int((p/'memory.max').read_text()),'stat':pairs('memory.stat'),
+  'swap':int((p/'memory.swap.current').read_text()),
+  'pressure':{'full_avg300':pressure['avg300']},
+  'events':pairs('memory.events')}))
 else:
  def api(path):
   with urllib.request.urlopen('http://127.0.0.1:5000'+path,timeout=5) as response:
@@ -258,21 +277,200 @@ def evaluate_quality(samples: list[dict[str, Any]], now: float) -> tuple[int, st
     return code, f'quality_bad={bad}/{known}; sampled={len(usable)}; span={span:.0f}s', bad, len(usable)
 
 
-def evaluate_memory(data: dict[str, Any], warning: float,
-                    critical: float) -> tuple[int, str]:
-    """Retain tmpfs/shmem in working-set usage; expose cumulative event counters."""
-    current, limit = int(data['current']), int(data['limit'])
-    if current < 0 or limit <= 0:
-        raise ValueError('Invalid memory limit or usage')
-    working = max(0, current - int(data['stat']['inactive_file']))
-    percent = 100 * working / limit
-    code = 2 if percent >= critical else 1 if percent >= warning else 0
-    events = data['events']
-    return code, (f'working_set={working / 2**20:.0f}MiB/{limit / 2**20:.0f}MiB ({percent:.1f}%)'
-                  f' | working_set_pct={percent:.2f}%;{warning};{critical};0;100'
-                  f' memory_current={current}B;;;0;{limit} memory_working_set={working}B;;;0;{limit}'
-                  f' memory_limit={limit}B;;;0 max_events={int(events["max"])}c'
-                  f' oom_events={int(events["oom"])}c oom_kills={int(events["oom_kill"])}c')
+MEMORY_STATE_PATH = '/run/nagios/frigate-memory-state.json'
+OOM_LATCH_SECONDS = 900
+
+
+def memory_state(
+  data: dict[str, Any], started_at: str, state_path: pathlib.Path, now: float
+) -> bool:
+  """Record same-container OOM counters atomically under a stable lock."""
+  import fcntl
+
+  started = datetime.datetime.fromisoformat(started_at.replace('Z', '+00:00'))
+  if started.tzinfo is None or started.utcoffset() is None:
+    raise ValueError('Invalid container start timezone')
+  started = started.timestamp()
+  if (
+    not math.isfinite(started)
+    or started < 0
+    or not math.isfinite(now)
+    or now < 0
+  ):
+    raise ValueError('Invalid container or state timestamp')
+  events = data['events']
+  counters = {key: int(events[key]) for key in ('oom', 'oom_kill')}
+  if any(
+    value < 0 or isinstance(events[key], bool)
+    for key, value in counters.items()
+  ):
+    raise ValueError('Invalid OOM counters')
+  state_path = pathlib.Path(state_path)
+  lock_path = state_path.with_name(state_path.name + '.lock')
+  try:
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o660)
+    new_lock = True
+  except FileExistsError:
+    lock_fd = os.open(str(lock_path), os.O_RDWR)
+    new_lock = False
+  production_state = state_path == pathlib.Path(MEMORY_STATE_PATH)
+  if new_lock and production_state and os.geteuid() == 0:
+    import pwd
+    nagios = pwd.getpwnam('nagios')
+    os.fchown(lock_fd, nagios.pw_uid, nagios.pw_gid)
+    os.fchmod(lock_fd, 0o660)
+  with os.fdopen(lock_fd, 'r+') as lock_file:
+    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    previous = None
+    if state_path.exists():
+      try:
+        previous = json.loads(state_path.read_text())
+      except (OSError, json.JSONDecodeError) as error:
+        raise ValueError('Invalid memory state') from error
+      if (
+        not isinstance(previous, dict)
+        or type(previous.get('version')) is not int
+        or previous['version'] != 1
+        or not all(
+          key in previous
+          for key in ('started', 'updated', 'oom', 'oom_kill', 'latch_until')
+        )
+      ):
+        raise ValueError('Invalid memory state schema')
+      for key in ('started', 'updated', 'latch_until'):
+        if (
+          not isinstance(previous[key], (int, float))
+          or isinstance(previous[key], bool)
+          or not math.isfinite(previous[key])
+          or previous[key] < 0
+        ):
+          raise ValueError('Invalid memory state timestamp')
+      if (
+        previous['updated'] > now + 60
+        or previous['latch_until'] > previous['updated'] + OOM_LATCH_SECONDS
+      ):
+        raise ValueError('Invalid memory state time range')
+      for key in ('oom', 'oom_kill'):
+        if (
+          not isinstance(previous[key], int)
+          or isinstance(previous[key], bool)
+          or previous[key] < 0
+        ):
+          raise ValueError('Invalid memory state counter')
+    same_container = previous is not None and previous['started'] == started
+    latch_until = 0.0
+    increased = False
+    if same_container:
+      if any(counters[key] < previous[key] for key in counters):
+        raise ValueError('Memory event counters decreased')
+      increased = any(counters[key] > previous[key] for key in counters)
+      latch_until = float(previous['latch_until'])
+    if increased:
+      latch_until = now + OOM_LATCH_SECONDS
+    active = same_container and now < latch_until
+    new_state = {
+      'version': 1,
+      'started': started,
+      'updated': now,
+      **counters,
+      'latch_until': latch_until,
+    }
+    old_stat = state_path.stat() if state_path.exists() else None
+    fd, temp_name = tempfile.mkstemp(
+      prefix=state_path.name + '.', dir=str(state_path.parent)
+    )
+    try:
+      with os.fdopen(fd, 'w') as temp_file:
+        json.dump(new_state, temp_file, separators=(',', ':'))
+        if old_stat is not None:
+          if os.geteuid() == 0:
+            os.fchown(temp_file.fileno(), old_stat.st_uid, old_stat.st_gid)
+          os.fchmod(temp_file.fileno(), old_stat.st_mode & 0o777)
+        elif production_state and os.geteuid() == 0:
+          import pwd
+          nagios = pwd.getpwnam('nagios')
+          os.fchown(temp_file.fileno(), nagios.pw_uid, nagios.pw_gid)
+          os.fchmod(temp_file.fileno(), 0o640)
+        temp_file.flush()
+        os.fsync(temp_file.fileno())
+      os.replace(temp_name, str(state_path))
+    finally:
+      if os.path.exists(temp_name):
+        os.unlink(temp_name)
+    return active
+
+
+def evaluate_memory(
+  data: dict[str, Any],
+  warning: float,
+  critical: float,
+  started_at: str = '1970-01-01T00:00:00+00:00',
+  state_path: pathlib.Path = pathlib.Path(MEMORY_STATE_PATH),
+  now: float | None = None,
+) -> tuple[int, str]:
+  """Alert on non-cache RAM, sustained full PSI, or a recent OOM event."""
+  current, limit = int(data['current']), int(data['limit'])
+  if current < 0 or limit <= 0:
+    raise ValueError('Invalid memory limit or usage')
+  stat = data['stat']
+  events = data['events']
+  cache = max(0, int(stat['file']) - int(stat['shmem']))
+  reclaimable = int(stat['slab_reclaimable'])
+  working = max(0, current - int(stat['inactive_file']))
+  swap = int(data['swap'])
+  pressure = finite(data['pressure']['full_avg300'])
+  counters = [int(events[key]) for key in ('max', 'oom', 'oom_kill')]
+  if (
+    swap < 0
+    or reclaimable < 0
+    or int(stat['file']) < 0
+    or int(stat['shmem']) < 0
+    or int(stat['inactive_file']) < 0
+    or pressure < 0
+    or pressure > 100
+    or any(value < 0 for value in counters)
+  ):
+    raise ValueError('Invalid memory limit or usage')
+  noncache = current - cache - reclaimable
+  if noncache < 0:
+    raise ValueError('Invalid non-cache memory usage')
+  percent = 100 * noncache / limit
+  code = (
+    2
+    if percent >= critical or pressure >= 5
+    else 1
+    if (percent >= warning or pressure >= 1)
+    else 0
+  )
+  try:
+    oom_active = memory_state(
+      data, started_at, state_path, time.time() if now is None else now
+    )
+  except (OSError, ValueError, TypeError, KeyError) as error:
+    if code != 2:
+      raise
+    state_note = f'; state_error={type(error).__name__}'
+    recent_oom = 'unknown'
+    oom_active = False
+  else:
+    state_note = ''
+    recent_oom = 'yes' if oom_active else 'no'
+  if oom_active:
+    code = 2
+  return code, (
+    f'noncache_RAM={noncache / 2**20:.0f}MiB ({percent:.1f}%); '
+    f'file_cache={cache / 2**20:.0f}MiB; '
+    f'swap={swap / 2**20:.0f}MiB; '
+    f'full_pressure_5m={pressure:.2f}%; recent_oom={recent_oom}'
+    f'{state_note} | '
+    f'memory_noncache={noncache}B;{warning * limit / 100:.0f};'
+    f'{critical * limit / 100:.0f};0;{limit} '
+    f'memory_cache={cache}B;;;0;{limit} memory_swap={swap}B;;;0 '
+    f'memory_working_set={working}B;;;0;{limit} '
+    f'memory_full_pressure={pressure:.2f}%;1;5;0;100 '
+    f'memory_limit={limit}B;;;0 max_events={counters[0]}c '
+    f'oom_events={counters[1]}c oom_kills={counters[2]}c'
+  )
 
 
 def execute(command: list[str], deadline: float) -> str:
@@ -318,7 +516,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if not 0 <= args.warning < args.critical <= 100:
                 raise ValueError('Invalid memory thresholds')
-            code, message = evaluate_memory(data, args.warning, args.critical)
+            code, message = evaluate_memory(data, args.warning, args.critical,
+                                            info['StartedAt'])
         print(f'FRIGATE {name or "memory"} {("OK", "WARNING", "CRITICAL", "UNKNOWN")[code]}: {message}')
         return code
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, OverflowError) as error:

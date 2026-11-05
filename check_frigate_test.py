@@ -2,8 +2,11 @@
 import copy
 import importlib.machinery
 import importlib.util
+import json
 import pathlib
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -102,11 +105,242 @@ class FrigateChecks(unittest.TestCase):
         self.assertEqual(check.evaluate_camera(self.camera, 100, 120, 300)[0], 0)
 
     def test_memory_thresholds_and_historical_counters(self):
-        for usage, code in ((840, 0), (850, 1), (950, 2)):
-            data = {'current': usage + 100, 'limit': 1000, 'stat': {'inactive_file': 100}, 'events': {'max': 42, 'oom': 1, 'oom_kill': 1}}
-            result = check.evaluate_memory(data, 85, 95)
-            self.assertEqual(result[0], code)
-            self.assertIn('oom_kills=1c', result[1])
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = pathlib.Path(directory) / 'state.json'
+            data = self.memory_fixture()
+            data['stat'].update(file=100, inactive_file=100)
+            data.update(swap=7)
+            data['events'].update(max=42, oom=1, oom_kill=1)
+            for usage, code in ((840, 0), (850, 1), (950, 2)):
+                data['current'] = usage + 100
+                result = check.evaluate_memory(
+                    data, 85, 95, state_path=state_path
+                )
+                self.assertEqual(result[0], code)
+                self.assertIn('memory_cache=100B', result[1])
+                self.assertIn(f'memory_noncache={usage}B', result[1])
+                self.assertIn('memory_swap=7B', result[1])
+
+    def test_memory_cache_shmem_slab_and_pressure_thresholds(self):
+        unit = 2**20
+        data = {
+            'current': 1200 * unit,
+            'limit': 1000 * unit,
+            'stat': {
+                'file': 500 * unit,
+                'shmem': 100 * unit,
+                'slab_reclaimable': 100 * unit,
+                'inactive_file': 50 * unit,
+            },
+            'swap': 12 * unit,
+            'pressure': {'full_avg300': 1.0},
+            'events': {'max': 0, 'oom': 0, 'oom_kill': 0},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'state.json'
+            code, message = check.evaluate_memory(data, 85, 95, state_path=path)
+        self.assertEqual(code, 1)
+        self.assertIn('noncache_RAM=700MiB (70.0%)', message)
+        self.assertIn('file_cache=400MiB', message)
+        self.assertIn('swap=12MiB', message)
+        self.assertIn('recent_oom=no', message)
+        self.assertIn(f'memory_noncache={700 * unit}B', message)
+        self.assertIn(f'memory_cache={400 * unit}B', message)
+        self.assertIn(f'memory_swap={12 * unit}B', message)
+        self.assertIn('memory_full_pressure=1.00%', message)
+        self.assertIn(f'memory_working_set={1150 * unit}B', message)
+        data['pressure']['full_avg300'] = 5
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'state'
+            self.assertEqual(
+                check.evaluate_memory(data, 85, 95, state_path=path)[0], 2
+            )
+
+    def test_memory_pressure_requires_finite_percentages(self):
+        data = self.memory_fixture()
+        data['pressure']['full_avg300'] = float('nan')
+        with self.assertRaises(ValueError):
+            check.evaluate_memory(data, 85, 95)
+
+    def test_memory_diagnostic_reads_cgroup_swap_and_full_pressure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            files = {
+                'memory.current': '1234',
+                'memory.max': '4096',
+                'memory.swap.current': '77',
+                'memory.stat': 'file 900\nshmem 100\n'
+                'slab_reclaimable 80\ninactive_file 700\n',
+                'memory.events': 'max 4\noom 2\noom_kill 1\n',
+                'memory.pressure': 'some avg10=0.00 avg60=0.00 '
+                'avg300=0.00 total=0\n'
+                'full avg10=0.50 avg60=0.25 '
+                'avg300=1.25 total=9000\n',
+            }
+            for name, contents in files.items():
+                (root / name).write_text(contents)
+            diagnostic = check.DIAGNOSTIC.replace(
+                "pathlib.Path('/sys/fs/cgroup')", f'pathlib.Path({str(root)!r})'
+            )
+            result = subprocess.run(
+                [sys.executable, '-c', diagnostic, 'memory', ''],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(result.stdout)
+            self.assertEqual(data['swap'], 77)
+            self.assertEqual(data['pressure']['full_avg300'], 1.25)
+            (root / 'memory.pressure').write_text(
+                'full avg10=nan avg60=0 avg300=0 total=0\n'
+            )
+            failed = subprocess.run(
+                [sys.executable, '-c', diagnostic, 'memory', ''],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+
+    def test_oom_latch_tracks_same_container_and_expires(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = pathlib.Path(directory) / 'state.json'
+            data = self.memory_fixture()
+            data['events'].update(oom=2, oom_kill=3)
+
+            def evaluate(
+                now, started='2026-11-04T00:00:00+00:00', path=state_path
+            ):
+                return check.evaluate_memory(data, 85, 95, started, path, now)
+
+            self.assertEqual(evaluate(1000)[0], 0)
+            data['events']['oom_kill'] = 4
+            code, message = evaluate(1001)
+            self.assertEqual(code, 2)
+            self.assertIn('recent_oom=yes', message)
+            self.assertEqual(evaluate(1899)[0], 2)
+            self.assertEqual(evaluate(1901)[0], 0)
+            restart_path = pathlib.Path(directory) / 'restart.json'
+            self.assertEqual(evaluate(1000, path=restart_path)[0], 0)
+            data['events']['oom_kill'] += 1
+            self.assertEqual(evaluate(1001, path=restart_path)[0], 2)
+            self.assertEqual(
+                evaluate(1002, '2026-11-05T00:00:00+00:00', restart_path)[0], 0
+            )
+
+    def test_invalid_oom_state_is_unknown_unless_memory_is_critical(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = pathlib.Path(directory) / 'state.json'
+            state_path.write_text('{broken')
+            data = self.memory_fixture()
+            with self.assertRaises(ValueError):
+                check.evaluate_memory(
+                    data, 85, 95, '2026-11-04T00:00:00+00:00', state_path, 1000
+                )
+            data['current'] = 1000
+            self.assertEqual(
+                check.evaluate_memory(
+                    data, 85, 95, '2026-11-04T00:00:00+00:00', state_path, 1000
+                )[0],
+                2,
+            )
+
+    def test_state_replacement_preserves_owner_and_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'state.json'
+            data = self.memory_fixture()
+            check.evaluate_memory(data, 85, 95, state_path=path, now=1000)
+            path.chmod(0o640)
+            before = path.stat()
+            check.evaluate_memory(data, 85, 95, state_path=path, now=1001)
+            after = path.stat()
+            self.assertEqual(
+                (after.st_uid, after.st_mode), (before.st_uid, before.st_mode)
+            )
+
+    def test_memory_state_lock_does_not_wait(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'state.json'
+            lock_path = path.with_name(path.name + '.lock')
+            data = self.memory_fixture()
+            with lock_path.open('w') as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    check.memory_state(
+                        data, '2026-11-04T00:00:00+00:00', path, 1000
+                    )
+            self.assertEqual(
+                check.evaluate_memory(data, 85, 95, state_path=path, now=1000)[
+                    0
+                ],
+                0,
+            )
+
+    def test_state_chmod_race_does_not_touch_symlink_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'state.json'
+            victim = path.with_name('victim')
+            data = self.memory_fixture()
+            check.evaluate_memory(data, 85, 95, state_path=path, now=1000)
+            path.chmod(0o640)
+            victim.write_text('safe')
+            victim.chmod(0o600)
+            chmod = check.os.chmod
+
+            def attack(name, mode):
+                pathlib.Path(name).unlink()
+                pathlib.Path(name).symlink_to(victim)
+                chmod(name, mode)
+
+            with mock.patch.object(check.os, 'chmod', side_effect=attack):
+                check.evaluate_memory(data, 85, 95, state_path=path, now=1001)
+            self.assertEqual(victim.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            self.assertFalse(path.is_symlink())
+
+    def test_memory_cli_state_failure_is_unknown_or_preserves_critical(self):
+        started = '2026-11-04T00:00:00+00:00'
+        info = json.dumps({'Running': True, 'StartedAt': started})
+        for current, expected in ((100, 3), (1000, 2)):
+            data = self.memory_fixture()
+            data['current'] = current
+            with (
+                mock.patch.object(
+                    check, 'execute', side_effect=[info, json.dumps(data)]
+                ),
+                mock.patch.object(check, 'memory_state', side_effect=OSError()),
+                mock.patch('builtins.print'),
+            ):
+                self.assertEqual(check.main(['memory']), expected)
+
+    def test_invalid_memory_threshold_cli_is_unknown(self):
+        info = json.dumps(
+            {'Running': True, 'StartedAt': '2026-11-04T00:00:00+00:00'}
+        )
+        data = json.dumps(self.memory_fixture())
+        with (
+            mock.patch.object(check, 'execute', side_effect=[info, data]),
+            mock.patch('builtins.print'),
+        ):
+            self.assertEqual(
+                check.main(['memory', '--warning', '95', '--critical', '85']), 3
+            )
+
+    def memory_fixture(self):
+        return {
+            'current': 100,
+            'limit': 1000,
+            'stat': {
+                'file': 0,
+                'shmem': 0,
+                'slab_reclaimable': 0,
+                'inactive_file': 0,
+            },
+            'swap': 0,
+            'pressure': {'full_avg300': 0.0},
+            'events': {'max': 0, 'oom': 0, 'oom_kill': 0},
+        }
 
     def test_invalid_memory(self):
         with self.assertRaises(ValueError):
