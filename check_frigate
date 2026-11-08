@@ -14,7 +14,7 @@ import tempfile
 import time
 from typing import Any
 
-CAMERAS = ('Doorbell', 'Garage', 'Kitchen', 'Kids')
+CAMERAS = ('Basement', 'Doorbell', 'Garage', 'Kitchen', 'Kids')
 QUALITY_CLASSIFIER = r'''
 import re
 def quality_status(returncode, stderr, frames):
