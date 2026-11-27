@@ -1,10 +1,14 @@
 #!/bin/bash
 
-DOCKER='/usr/bin/docker'
+DOCKER="${DOCKER:-/usr/bin/docker}"
+RESTART_LOOP_COUNT="${RESTART_LOOP_COUNT:-3}"
+RESTART_LOOP_WINDOW="${RESTART_LOOP_WINDOW:-900}"
 FMT_IP='{{ .NetworkSettings.IPAddress }}'
 FMT_NETWORK='{{range .NetworkSettings.Networks}}{{.IPAddress}},{{end}}'
 FMT_HEALTH='{{ .State.Health.Status }}'
 FMT_RUNNING='{{ .State.Running }}'
+FMT_RESTARTING='{{ .State.Restarting }}'
+FMT_RESTART_COUNT='{{ .RestartCount }}'
 FMT_STARTED='{{ .State.StartedAt }}'
 INSPECT="$DOCKER inspect"
 
@@ -26,40 +30,65 @@ if [[ -z "$CONTAINER" ]]; then
   exit 0
 fi
 
-CONTAINER_U=$(echo $CONTAINER | tr [:lower:] [:upper:])
-RUNNING=$($INSPECT --format="${FMT_RUNNING}" $CONTAINER 2> /dev/null)
+CONTAINER_U=$(echo "$CONTAINER" | tr '[:lower:]' '[:upper:]')
+RUNNING=$($INSPECT --format="${FMT_RUNNING}" "$CONTAINER" 2> /dev/null)
 if [ $? -eq 1 ]; then
   echo "$CONTAINER_U CRITICAL: Container does not exist."
   exit 2
 fi
+
+RESTARTING=$($INSPECT --format="${FMT_RESTARTING}" "$CONTAINER" 2> /dev/null)
+RESTART_COUNT=$($INSPECT --format="${FMT_RESTART_COUNT}" "$CONTAINER" 2> /dev/null)
+if ! [[ "$RESTART_COUNT" =~ ^[0-9]+$ ]]; then
+  RESTART_COUNT=0
+fi
+
+if [ "$RESTARTING" == "true" ]; then
+  if [[ "$RESTART_COUNT" -ge "$RESTART_LOOP_COUNT" ]]; then
+    echo "$CONTAINER_U CRITICAL: Container is in a restart loop (RestartCount=$RESTART_COUNT, status=restarting). | RestartCount=$RESTART_COUNT"
+    exit 2
+  fi
+  echo "$CONTAINER_U WARNING: Container is restarting (RestartCount=$RESTART_COUNT). | RestartCount=$RESTART_COUNT"
+  exit 1
+fi
+
 if [ "$RUNNING" == "false" ]; then
   echo "$CONTAINER_U WARNING: Container is not running."
   exit 1
 fi
-HEALTH=$($INSPECT --format="${FMT_HEALTH}" $CONTAINER 2> /dev/null)
-if [ -z "$HEALTH" ]; then
-  HEALTH="healthchecks are not implemented"
-elif [ "$HEALTH" != "healthy" ]; then
-  echo "$CONTAINER_U WARNING: Container is $HEALTH."
-  exit 1
+
+RAW_STARTED=$($INSPECT --format="${FMT_STARTED}" "$CONTAINER" 2> /dev/null)
+if [ -n "$RAW_STARTED" ]; then
+  STARTED=$(date --date="$RAW_STARTED" 2> /dev/null)
+else
+  STARTED=""
 fi
-STARTED=$(date --date="$($INSPECT --format="${FMT_STARTED}" $CONTAINER)")
 if [ -z "$STARTED" ]; then
   STARTED=${RAW_STARTED:-"Unknown"}
   started_epoch=0
 else
   started_epoch=$(date --date="$STARTED" +%s)
 fi
-now=$(date +%s)
-if [[ "$started_epoch" -gt $((now-60)) ]]; then
-  echo "$CONTAINER_U WARNING: Container just restarted at $(date \
-                                                            --date="$STARTED")"
+
+now="${NOW_EPOCH:-$(date +%s)}"
+age=$((now - started_epoch))
+if [[ "$RESTART_COUNT" -ge "$RESTART_LOOP_COUNT" && "$started_epoch" -gt 0 && "$age" -lt "$RESTART_LOOP_WINDOW" ]]; then
+  echo "$CONTAINER_U CRITICAL: Container is in a restart loop (RestartCount=$RESTART_COUNT, started ${age}s ago at $STARTED). | RestartCount=$RESTART_COUNT"
+  exit 2
+fi
+
+HEALTH=$($INSPECT --format="${FMT_HEALTH}" "$CONTAINER" 2> /dev/null)
+if [ -z "$HEALTH" ]; then
+  HEALTH="healthchecks are not implemented"
+elif [ "$HEALTH" != "healthy" ]; then
+  echo "$CONTAINER_U WARNING: Container is $HEALTH."
   exit 1
 fi
-NETWORK=$($INSPECT --format="${FMT_IP}" $CONTAINER)
+
+NETWORK=$($INSPECT --format="${FMT_IP}" "$CONTAINER")
 if [ -z "$NETWORK" ]; then
-  NETWORK=$($INSPECT --format="$FMT_NETWORK" $CONTAINER | sed 's/,$//')
+  NETWORK=$($INSPECT --format="$FMT_NETWORK" "$CONTAINER" | sed 's/,$//')
 fi
 echo -n "$CONTAINER_U OK: Container is running and $HEALTH"
-echo " | IP: $NETWORK, StartedAt: $STARTED"
+echo " | IP: $NETWORK, StartedAt: $STARTED, RestartCount: $RESTART_COUNT"
 exit 0
