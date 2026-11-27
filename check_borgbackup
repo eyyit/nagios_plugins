@@ -1,32 +1,85 @@
-#!/bin/bash -e
+#!/bin/bash
+set -u
+
 warning=24
 critical=72
+statusfile=""
 
-currentDate=$(date "+%s")
+currentDate="${NOW_EPOCH:-$(date "+%s")}"
 
 while getopts "s:w:c:" optionName; do
   case "$optionName" in
     s) statusfile="$OPTARG";;
-    w) warning=$OPTARG;;
-    c) critical=$OPTARG;;
+    w) warning="$OPTARG";;
+    c) critical="$OPTARG";;
+    *)
+      echo "BACKUP UNKNOWN: Invalid option."
+      exit 3
+      ;;
   esac
 done
 
-# check to see if the statusfile exists
-if ! [ -r "$statusfile" ]; then
-  echo -n 'CRITICAL: The borgbackup statusfile you pointed to does not exist!'
-  echo "- ${statusfile}"
+if ! [[ "$warning" =~ ^[0-9]+$ ]] || ! [[ "$critical" =~ ^[0-9]+$ ]] || [ "$warning" -gt "$critical" ]; then
+  echo "BACKUP UNKNOWN: Invalid warning/critical thresholds (w=${warning}, c=${critical})."
+  exit 3
+fi
+
+# Check that statusfile was provided and is readable
+if [ -z "$statusfile" ] || ! [ -r "$statusfile" ]; then
+  echo "BACKUP CRITICAL: The borgbackup statusfile does not exist or is unreadable - ${statusfile}"
   exit 2
 fi
 
-lastBackupDateString=$(grep -m1 'Time (end):' "$statusfile" | \
-                       sed -e 's/Time (end):\s\+//g')
+if ! [ -s "$statusfile" ]; then
+  echo "BACKUP CRITICAL: The borgbackup statusfile is empty - ${statusfile}"
+  exit 2
+fi
+
+# Check for explicit failure indicators in the status file
+if grep -Eiq '(terminating with error|backup failed|command exited with non-zero)' "$statusfile"; then
+  echo "BACKUP CRITICAL: Borgbackup statusfile indicates a failed backup - ${statusfile}"
+  exit 2
+fi
+
+exitCodeLine=$(grep -Eim1 '^(exit[ _-]?code|status|rc)[[:space:]]*[:=]' "$statusfile" || true)
+if [ -n "$exitCodeLine" ]; then
+  exitCodeVal=$(printf '%s\n' "$exitCodeLine" | sed -E 's/^[^:=]+[:=][[:space:]]*//; s/[[:space:]]+$//')
+  if [[ "$exitCodeVal" =~ ^[0-9]+$ ]]; then
+    if [ "$exitCodeVal" -ne 0 ]; then
+      echo "BACKUP CRITICAL: Borgbackup recorded non-zero exit status (${exitCodeVal}) - ${statusfile}"
+      exit 2
+    fi
+  elif ! [[ "${exitCodeVal,,}" =~ ^(ok|success|succeeded|passed)$ ]]; then
+    echo "BACKUP CRITICAL: Borgbackup recorded unsuccessful status (${exitCodeVal}) - ${statusfile}"
+    exit 2
+  fi
+fi
+
+# Extract the completion timestamp line and reject missing/empty values
+rawLine=$(grep 'Time (end):' "$statusfile" | tail -n 1 || true)
+lastBackupDateString=$(printf '%s\n' "$rawLine" | sed -E 's/^.*Time \(end\):[[:space:]]*//; s/[[:space:]]+$//')
+
+if [ -z "$lastBackupDateString" ]; then
+  echo "BACKUP CRITICAL: Missing or empty 'Time (end):' completion record in ${statusfile}"
+  exit 2
+fi
+
 if ! lastBackupDate=$(date -d "${lastBackupDateString}" "+%s" 2>&1); then
-  echo "UNKNOWN: ${lastBackupDate}"
+  echo "BACKUP UNKNOWN: Unparseable completion timestamp '${lastBackupDateString}': ${lastBackupDate}"
+  exit 3
+fi
+
+if ! [[ "$lastBackupDate" =~ ^-?[0-9]+$ ]]; then
+  echo "BACKUP UNKNOWN: Invalid parsed completion timestamp '${lastBackupDate}'"
   exit 3
 fi
 
 diff=$((currentDate - lastBackupDate))
+
+if [ "$diff" -lt 0 ]; then
+  echo "BACKUP UNKNOWN: Completion timestamp is in the future (${lastBackupDateString}, ${diff}s)"
+  exit 3
+fi
 
 h=$((diff/3600))
 m=$(((diff%3600)/60))
@@ -34,11 +87,9 @@ s=$((diff%60))
 diff_time=$(printf "Last backup %02dh %02dm %02ds ago." ${h} ${m} ${s})
 
 if [ "${diff}" -gt "$((critical * 60 * 60))" ]; then
-  # this cert is has already expired! return critical status.
   printf "BACKUP CRITICAL: No backup in over %s hours! %s\n" "$critical" "$diff_time"
   exit 2
 elif [ "${diff}" -gt "$((warning * 60 * 60))" ]; then
-  # this cert is expiring within the warning threshold. return warning status.
   printf "BACKUP WARNING: No backup in over %s hours! %s\n" "$warning" "$diff_time"
   exit 1
 fi

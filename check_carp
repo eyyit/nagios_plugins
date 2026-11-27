@@ -1,31 +1,91 @@
 #!/bin/bash
+set -u
 
-declare -g dev="${1}"
-declare -g ip="${2}"
+dev="${1:-}"
+ip="${2:-}"
 
 if [[ -z "${dev}" ]] || [[ -z "${ip}" ]]; then
-  echo "Usage: ${0} \${dev} \${ip}"
-  exit 2
+  echo "CARP UNKNOWN: Usage: ${0} <dev> <ip>"
+  exit 3
 fi
 
-function get_status() {
-  kill -SIGUSR1 \
-    "$(/usr/bin/sleep 0.5 && \
-       /usr/bin/pgrep -f "/usr/sbin/ucarp.*${dev}.*${ip}")" &
+SYSLOG_FILE="${SYSLOG_FILE:-/var/log/syslog}"
+PGREP_BIN="${PGREP_BIN:-/usr/bin/pgrep}"
+KILL_BIN="${KILL_BIN:-kill}"
+CARP_TIMEOUT="${CARP_TIMEOUT:-5}"
 
-  tail -F -n 0 /var/log/syslog | while read -r line; do
-    status="$(echo "${line}" | grep 'ucarp.*INFO')"
-    if [[ -n "${status}" ]]; then
-      echo "${status}"
-      break
+if ! [[ "$CARP_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$CARP_TIMEOUT" -le 0 ]; then
+  echo "CARP UNKNOWN: Invalid CARP_TIMEOUT '${CARP_TIMEOUT}'"
+  exit 3
+fi
+
+if ! [ -r "$SYSLOG_FILE" ]; then
+  echo "CARP UNKNOWN: Cannot read syslog file ${SYSLOG_FILE}"
+  exit 3
+fi
+
+mapfile -t pids < <("$PGREP_BIN" -f "/usr/sbin/ucarp.*${dev}.*${ip}" 2>/dev/null || true)
+
+if [ "${#pids[@]}" -eq 0 ] || [ -z "${pids[0]}" ]; then
+  echo "CARP UNKNOWN: No ucarp process found for ${dev} (${ip})"
+  exit 3
+fi
+
+if [ "${#pids[@]}" -gt 1 ]; then
+  echo "CARP UNKNOWN: Multiple ucarp processes matched ${dev} (${ip}): ${pids[*]}"
+  exit 3
+fi
+
+pid="${pids[0]}"
+if ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+  echo "CARP UNKNOWN: Invalid PID '${pid}' returned for ${dev} (${ip})"
+  exit 3
+fi
+
+# Capture current syslog line count before signaling so we only inspect new lines
+start_line=$(wc -l < "$SYSLOG_FILE" 2>/dev/null || echo 0)
+
+if ! "$KILL_BIN" -SIGUSR1 "$pid" 2>/dev/null; then
+  echo "CARP UNKNOWN: Failed to send SIGUSR1 to ucarp pid ${pid} (${dev}/${ip})"
+  exit 3
+fi
+
+deadline=$(( $(date +%s) + CARP_TIMEOUT ))
+status=""
+
+while true; do
+  if [ -r "$SYSLOG_FILE" ]; then
+    cur_lines=$(wc -l < "$SYSLOG_FILE" 2>/dev/null || echo 0)
+    if [ "$cur_lines" -lt "$start_line" ]; then
+      # Syslog rotated; scan from start of new file
+      start_line=0
     fi
-  done
-}
+    if [ "$cur_lines" -gt "$start_line" ]; then
+      status=$(tail -n +"$((start_line + 1))" "$SYSLOG_FILE" | grep -E "ucarp\[${pid}\]:.*INFO" | tail -n 1 || true)
+      if [ -n "$status" ]; then
+        break
+      fi
+    fi
+  fi
 
-status="$(get_status)"
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    break
+  fi
+  sleep 0.1
+done
 
-if echo "${status}" | grep 'MASTER'; then
+if [ -z "$status" ]; then
+  echo "CARP UNKNOWN: Timed out after ${CARP_TIMEOUT}s waiting for ucarp[${pid}] (${dev}/${ip}) status"
+  exit 3
+fi
+
+if printf '%s\n' "$status" | grep -q 'MASTER'; then
+  echo "CARP OK: ${status}"
   exit 0
-else
+elif printf '%s\n' "$status" | grep -q 'BACKUP'; then
+  echo "CARP WARNING: ${status}"
   exit 1
+else
+  echo "CARP UNKNOWN: Unexpected ucarp[${pid}] status: ${status}"
+  exit 3
 fi

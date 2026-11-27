@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Unit tests for check_docker restart-loop detection."""
+"""Unit tests for check_docker restart-loop detection and failure handling."""
 
 from datetime import datetime, timezone
 import os
@@ -13,12 +13,24 @@ BASE_STARTED_AT = '2026-11-27T18:00:00Z'
 BASE_EPOCH = int(datetime(2026, 11, 27, 18, 0, 0, tzinfo=timezone.utc).timestamp())
 
 
-def _make_fake_docker(tmp_dir, *, ps_rc=0, exists=True, running='true',
-                      restarting='false', restart_count='0',
-                      health='healthy', started_at='2026-11-27T18:00:00Z',
-                      ip='172.18.0.5'):
+def _make_fake_docker(tmp_dir, *, ps_rc=0, exists=True, inspect_rc=None,
+                      inspect_raw=None, running='true', restarting='false',
+                      restart_count='0', health='healthy',
+                      started_at='2026-11-27T18:00:00Z', ip='172.18.0.5'):
   """Create an executable fake docker CLI for testing check_docker."""
   path = os.path.join(tmp_dir, 'fake_docker')
+  if inspect_rc is None:
+    inspect_rc = 0 if exists else 1
+  if inspect_raw is None:
+    if inspect_rc == 0:
+      inspect_out = f"{running}|{restarting}|{restart_count}|{started_at}|{health}|{ip}|{ip},"
+    elif inspect_rc == 1 and not exists:
+      inspect_out = "Error: No such object: nginx"
+    else:
+      inspect_out = "Error: daemon failure"
+  else:
+    inspect_out = inspect_raw
+
   body = f"""#!/bin/bash
 if [ "$1" = "ps" ]; then
   if [ "$2" = "-q" ]; then
@@ -31,21 +43,8 @@ if [ "$1" = "images" ]; then
   exit 0
 fi
 if [ "$1" = "inspect" ]; then
-  if [ "{str(exists).lower()}" != "true" ]; then
-    exit 1
-  fi
-  fmt="${{2#--format=}}"
-  case "$fmt" in
-    *"State.Running"*) echo "{running}" ;;
-    *"State.Restarting"*) echo "{restarting}" ;;
-    *"RestartCount"*) echo "{restart_count}" ;;
-    *"State.Health.Status"*) echo "{health}" ;;
-    *"State.StartedAt"*) echo "{started_at}" ;;
-    *"NetworkSettings.IPAddress"*) echo "{ip}" ;;
-    *"NetworkSettings.Networks"*) echo "{ip}," ;;
-    *) echo "" ;;
-  esac
-  exit 0
+  printf '%s\\n' {inspect_out!r}
+  exit {inspect_rc}
 fi
 exit 0
 """
@@ -67,7 +66,6 @@ class TestCheckDocker(unittest.TestCase):
     )
 
   def test_single_recent_restart_is_ok(self):
-    # Started 20s ago with RestartCount=0 (normal docker restart / compose up)
     with tempfile.TemporaryDirectory() as tmp:
       fake = _make_fake_docker(
           tmp, restart_count='0', started_at=BASE_STARTED_AT)
@@ -85,7 +83,6 @@ class TestCheckDocker(unittest.TestCase):
       self.assertIn('NGINX OK', proc.stdout)
 
   def test_restart_loop_detected_while_running_recently(self):
-    # RestartCount=3 and started 20s ago (< 900s window) -> CRITICAL
     with tempfile.TemporaryDirectory() as tmp:
       fake = _make_fake_docker(
           tmp, restart_count='3', started_at=BASE_STARTED_AT,
@@ -105,7 +102,6 @@ class TestCheckDocker(unittest.TestCase):
       self.assertIn('status=restarting', proc.stdout)
 
   def test_old_restart_count_recovers_after_window(self):
-    # RestartCount=5, but stable for 1000s (> 900s window) -> OK
     with tempfile.TemporaryDirectory() as tmp:
       fake = _make_fake_docker(
           tmp, restart_count='5', started_at=BASE_STARTED_AT)
@@ -134,6 +130,41 @@ class TestCheckDocker(unittest.TestCase):
       proc = self._run(fake)
       self.assertEqual(proc.returncode, 2)
       self.assertIn('CRITICAL: Container does not exist', proc.stdout)
+
+  def test_inspect_exit_125_is_unknown_not_ok(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      fake = _make_fake_docker(tmp, inspect_rc=125, inspect_raw='permission denied')
+      proc = self._run(fake)
+      self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+      self.assertIn('UNKNOWN: Docker inspect failed (exit 125)', proc.stdout)
+
+  def test_inspect_timeout_is_unknown(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      fake = _make_fake_docker(tmp, inspect_rc=124, inspect_raw='')
+      proc = self._run(fake)
+      self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+      self.assertIn('UNKNOWN: Docker inspect timed out', proc.stdout)
+
+  def test_inspect_invalid_schema_is_unknown(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      fake = _make_fake_docker(tmp, inspect_rc=0, inspect_raw='malformed-output')
+      proc = self._run(fake)
+      self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+      self.assertIn('UNKNOWN: Invalid docker inspect schema', proc.stdout)
+
+  def test_inspect_invalid_running_bool_is_unknown(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      fake = _make_fake_docker(tmp, running='maybe')
+      proc = self._run(fake)
+      self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+      self.assertIn('UNKNOWN: Invalid docker inspect State.Running', proc.stdout)
+
+  def test_no_healthcheck_container_is_ok(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      fake = _make_fake_docker(tmp, health='')
+      proc = self._run(fake)
+      self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+      self.assertIn('healthchecks are not implemented', proc.stdout)
 
 
 if __name__ == '__main__':

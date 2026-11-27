@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import fcntl
 import hashlib
 import json
 import math
@@ -77,71 +78,120 @@ def stat_file(filename):
   return {'inode': file_stat.st_ino, 'size': file_stat.st_size}
 
 
+def _valid_sample(sample):
+  if not isinstance(sample, dict):
+    return False
+  for key in ('inode', 'size', 'timestamp'):
+    val = sample.get(key)
+    if not isinstance(val, int) or isinstance(val, bool):
+      return False
+  if 'cumulative' in sample:
+    cum = sample['cumulative']
+    if not isinstance(cum, int) or isinstance(cum, bool) or cum < 0:
+      return False
+  return True
+
+
 def get_state(logfile, min_age, timestamp=None):
   state_directory = get_state_directory()
   statefile = get_state_path(logfile, state_directory)
-  now = int(time.time()) if timestamp is None else timestamp
-  samples = read_state(statefile)
+  lockfile = f'{statefile}.lock'
 
-  valid_samples = []
-  for sample in samples:
-    if (isinstance(sample, dict) and
-        all(isinstance(sample.get(key), int)
-            for key in ('inode', 'size', 'timestamp')) and
-        0 <= now - sample['timestamp'] <= min_age * 2):
-      valid_samples.append(sample)
-  valid_samples.sort(key=lambda sample: sample['timestamp'])
-
-  newest = stat_file(logfile)
-  newest['timestamp'] = now
-  if valid_samples:
-    previous = valid_samples[-1]
-    if (newest['inode'] != previous['inode'] or
-        newest['size'] < previous['size']):
-      valid_samples = []
-  valid_samples.append(newest)
-
-  descriptor = None
-  temporary = None
+  lock_fd = os.open(lockfile, os.O_CREAT | os.O_RDWR, 0o600)
   try:
-    descriptor, temporary = tempfile.mkstemp(
-        prefix='.tmp-', dir=state_directory, text=True)
-    with os.fdopen(descriptor, 'w', encoding='utf-8') as state_handle:
-      descriptor = None
-      json.dump(valid_samples, state_handle)
-    os.replace(temporary, statefile)
-  except OSError:
-    if descriptor is not None:
-      os.close(descriptor)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    now = int(time.time()) if timestamp is None else timestamp
+    samples = read_state(statefile)
+
+    valid_samples = []
+    for sample in samples:
+      if (_valid_sample(sample) and
+          0 <= now - sample['timestamp'] <= min_age * 2):
+        valid_samples.append(sample)
+    valid_samples.sort(key=lambda sample: sample['timestamp'])
+
+    # Backfill cumulative counter on any legacy samples lacking it
+    if valid_samples and 'cumulative' not in valid_samples[0]:
+      running_total = 0
+      prev_s = None
+      for s in valid_samples:
+        if prev_s is not None:
+          if s['inode'] == prev_s['inode'] and s['size'] >= prev_s['size']:
+            running_total += s['size'] - prev_s['size']
+          else:
+            running_total += s['size']
+        s['cumulative'] = running_total
+        prev_s = s
+
+    newest = stat_file(logfile)
+    newest['timestamp'] = now
+    if valid_samples:
+      previous = valid_samples[-1]
+      prev_cum = previous.get('cumulative', 0)
+      if (newest['inode'] == previous['inode'] and
+          newest['size'] >= previous['size']):
+        delta = newest['size'] - previous['size']
+      else:
+        # Preserve cumulative growth across log rotations or truncations
+        delta = newest['size']
+      newest['cumulative'] = prev_cum + delta
+    else:
+      newest['cumulative'] = 0
+    valid_samples.append(newest)
+
+    descriptor = None
+    temporary = None
     try:
-      if temporary is not None:
-        os.unlink(temporary)
+      descriptor, temporary = tempfile.mkstemp(
+          prefix='.tmp-', dir=state_directory, text=True)
+      with os.fdopen(descriptor, 'w', encoding='utf-8') as state_handle:
+        descriptor = None
+        json.dump(valid_samples, state_handle)
+        state_handle.flush()
+        os.fsync(state_handle.fileno())
+      os.replace(temporary, statefile)
     except OSError:
-      pass
-    raise
-  return valid_samples
+      if descriptor is not None:
+        os.close(descriptor)
+      try:
+        if temporary is not None:
+          os.unlink(temporary)
+      except OSError:
+        pass
+      raise
+    return valid_samples
+  finally:
+    try:
+      fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+      os.close(lock_fd)
 
 
 def evaluate(logfile, samples, min_age, warning, critical):
   if len(samples) < 2:
-    return 0, 'Waiting for more data (initializing sample history)'
+    return 3, 'Waiting for more data (initializing sample history)'
 
   oldest = samples[0]
   newest = samples[-1]
-  delta_size = newest['size'] - oldest['size']
   delta_time = newest['timestamp'] - oldest['timestamp']
 
-  if newest['inode'] != oldest['inode']:
-    return 0, 'Detected log rotation. Reset state.'
-  if delta_size < 0:
-    return 0, 'Detected log truncation. Reset state.'
   if delta_time <= 0:
     return 3, f'Invalid time delta: {delta_time} seconds'
   if delta_time < min_age:
     minutes = delta_time // 60
     required = min_age // 60
-    return 0, (f'Waiting for more data ({minutes} minutes collected, need '
+    return 3, (f'Waiting for more data ({minutes} minutes collected, need '
                f'{required}) before evaluating log growth rate.')
+
+  if 'cumulative' in newest and 'cumulative' in oldest:
+    delta_size = newest['cumulative'] - oldest['cumulative']
+  else:
+    if newest['inode'] != oldest['inode'] or newest['size'] < oldest['size']:
+      return 3, 'Insufficient cumulative history across log rotation/truncation.'
+    delta_size = newest['size'] - oldest['size']
+
+  if delta_size < 0:
+    return 3, f'Invalid negative byte delta: {delta_size}'
 
   bytes_per_second = delta_size / delta_time
   bytes_per_minute = delta_size * 60 / delta_time
