@@ -131,13 +131,17 @@ def get_state(logfile, min_age, timestamp=None):
       if (newest['inode'] == previous['inode'] and
           newest['size'] >= previous['size']):
         delta = newest['size'] - previous['size']
+        newest['cumulative'] = prev_cum + delta
+        valid_samples.append(newest)
       else:
-        # Preserve cumulative growth across log rotations or truncations
-        delta = newest['size']
-      newest['cumulative'] = prev_cum + delta
+        # Inode change or truncation means pre-rotation bytes cannot be
+        # confirmed; reset the window so this incomplete interval reports UNKNOWN.
+        newest['cumulative'] = 0
+        newest['rotated'] = True
+        valid_samples = [newest]
     else:
       newest['cumulative'] = 0
-    valid_samples.append(newest)
+      valid_samples.append(newest)
 
     descriptor = None
     temporary = None
@@ -169,6 +173,8 @@ def get_state(logfile, min_age, timestamp=None):
 
 def evaluate(logfile, samples, min_age, warning, critical):
   if len(samples) < 2:
+    if samples and samples[-1].get('rotated'):
+      return 3, 'Log rotation/truncation detected; resetting sample window (interval incomplete)'
     return 3, 'Waiting for more data (initializing sample history)'
 
   oldest = samples[0]
@@ -183,11 +189,13 @@ def evaluate(logfile, samples, min_age, warning, critical):
     return 3, (f'Waiting for more data ({minutes} minutes collected, need '
                f'{required}) before evaluating log growth rate.')
 
+  for prev_s, curr_s in zip(samples, samples[1:]):
+    if curr_s['inode'] != prev_s['inode'] or curr_s['size'] < prev_s['size']:
+      return 3, 'Log rotation/truncation detected during interval; rate is unknown.'
+
   if 'cumulative' in newest and 'cumulative' in oldest:
     delta_size = newest['cumulative'] - oldest['cumulative']
   else:
-    if newest['inode'] != oldest['inode'] or newest['size'] < oldest['size']:
-      return 3, 'Insufficient cumulative history across log rotation/truncation.'
     delta_size = newest['size'] - oldest['size']
 
   if delta_size < 0:

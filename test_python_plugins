@@ -232,35 +232,40 @@ class LogRateTest(unittest.TestCase):
     self.assertEqual(2, status)
     self.assertIn('120.00 KB/min', message)
 
-  def test_rotation_preserves_cumulative_growth_and_alerts(self):
+  def test_rotation_resets_window_and_returns_unknown(self):
+    """V10: inode change resets window and returns UNKNOWN instead of false OK, 0 B/min."""
     with tempfile.TemporaryDirectory() as state_root, \
          mock.patch.object(self.plugin, 'STATE_ROOT', state_root), \
          mock.patch.object(self.plugin, 'stat_file', side_effect=[
              {'inode': 1, 'size': 1000},
-             {'inode': 2, 'size': 102400},
-             {'inode': 3, 'size': 102400},
+             {'inode': 2, 'size': 0},
+             {'inode': 2, 'size': 122880},
          ]):
       first = self.plugin.get_state('/var/log/test', 60, timestamp=0)
-      second = self.plugin.get_state('/var/log/test', 60, timestamp=30)
-      third = self.plugin.get_state('/var/log/test', 60, timestamp=60)
+      rotated = self.plugin.get_state('/var/log/test', 60, timestamp=60)
+      after_growth = self.plugin.get_state('/var/log/test', 60, timestamp=120)
       state_directory = self.plugin.get_state_directory()
 
       self.assertEqual(1, len(first))
-      self.assertEqual([1, 2], [sample['inode'] for sample in second])
-      self.assertEqual([1, 2, 3], [sample['inode'] for sample in third])
-      self.assertEqual(204800, third[-1]['cumulative'])
+      self.assertEqual([2], [sample['inode'] for sample in rotated])
+      self.assertTrue(rotated[0].get('rotated'))
+      self.assertEqual([2, 2], [sample['inode'] for sample in after_growth])
+      self.assertEqual(122880, after_growth[-1]['cumulative'])
       self.assertEqual(0o700, pathlib.Path(state_directory).stat().st_mode & 0o777)
 
-      # Warm-up (single sample or insufficient elapsed time) returns UNKNOWN (3), not OK (0)
+      # Warm-up returns UNKNOWN (3).
       st1, _ = self.plugin.evaluate('/var/log/test', first, 60, 1, 2)
-      st2, _ = self.plugin.evaluate('/var/log/test', second, 60, 1, 2)
       self.assertEqual(3, st1)
-      self.assertEqual(3, st2)
 
-      # After min_age across two rotations, cumulative 200 KB/min triggers CRITICAL (2)
-      st3, msg3 = self.plugin.evaluate('/var/log/test', third, 60, 1, 2)
-      self.assertEqual(2, st3)
-      self.assertIn('200.00 KB/min', msg3)
+      # Rotation to an empty replacement file after min_age returns UNKNOWN (3), never OK 0 B/min.
+      st_rot, msg_rot = self.plugin.evaluate('/var/log/test', rotated, 60, 1, 2)
+      self.assertEqual(3, st_rot)
+      self.assertIn('rotation', msg_rot.lower())
+
+      # Once a full unrotated interval elapses on the new inode, growth alerts normally.
+      st_crit, msg_crit = self.plugin.evaluate('/var/log/test', after_growth, 60, 1, 2)
+      self.assertEqual(2, st_crit)
+      self.assertIn('120.00 KB/min', msg_crit)
 
   def test_legacy_samples_rotation_without_cumulative_is_unknown(self):
     samples = [
@@ -271,7 +276,7 @@ class LogRateTest(unittest.TestCase):
     status, message = self.plugin.evaluate('/var/log/test', samples, 60, 1, 2)
 
     self.assertEqual(3, status)
-    self.assertIn('Insufficient cumulative history', message)
+    self.assertIn('rotation', message.lower())
 
   def test_state_file_name_does_not_contain_log_path(self):
     state = self.plugin.get_state_path(
