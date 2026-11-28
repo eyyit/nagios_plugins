@@ -69,42 +69,73 @@ else
 fi
 
 # Test if the service is running
-RESULT=$(pgrep -x ${SERVICE})
-if [[ "${RESULT:-null}" = null ]]; then
-    echo "LSYNCD CRITICAL: service is not running."
-    exit 2
-else
-    echo -n "LSYNCD OK: "
+RESULT=$(pgrep -x "${SERVICE}" || true)
+if [[ -z "${RESULT}" ]]; then
+  echo "LSYNCD CRITICAL: service is not running."
+  exit 2
+fi
+
+if ! command -v bc >/dev/null 2>&1; then
+  echo "LSYNCD UNKNOWN: required dependency 'bc' is not installed."
+  exit 3
 fi
 
 # Calculate current inotify watches
-current_inotify_watches=$(awk '{print $3}' <(sysctl fs.inotify.max_user_watches))
+current_inotify_watches=$(sysctl -n fs.inotify.max_user_watches 2>/dev/null || true)
+if ! [[ "$current_inotify_watches" =~ ^[1-9][0-9]*$ ]]; then
+  echo "LSYNCD UNKNOWN: unable to read fs.inotify.max_user_watches."
+  exit 3
+fi
 
 # 2.1.x status file contains number of directories watched.  Avoids I/O overhead of find command.
-lsyncd_status_file=$(sed -n 's/.*statusFile\s*=\s*"\(.*\)",.*/\1/p' $lsyncd_conf_file)
-if [ -e "$lsyncd_status_file" ]; then
-  current_directories_to_watch=$(sed -n "s/Inotify watching \([0-9][0-9]*\) directories/\1/p" "$lsyncd_status_file")
+current_directories_to_watch=""
+lsyncd_status_file=$(sed -n 's/.*statusFile\s*=\s*"\(.*\)",.*/\1/p' "$lsyncd_conf_file" 2>/dev/null || true)
+if [[ -n "$lsyncd_status_file" && -e "$lsyncd_status_file" ]]; then
+  current_directories_to_watch=$(sed -n 's/Inotify watching \([0-9][0-9]*\) directories/\1/p' "$lsyncd_status_file" | head -n 1)
 fi
 
 # Fall back to old method if current_directories_to_watch is not a number
-if ! [[ "$current_directories_to_watch" =~ ^[0-9]+$ ]] ; then
-  # Store the values we pull from the configuration file to an array
+if ! [[ "$current_directories_to_watch" =~ ^[0-9]+$ ]]; then
   watch_list=()
-  for dir_watch in $(grep "source=\"/" ${lsyncd_conf_file} | grep -ve '^[ ]*--' ); do
-    current_dir=$(echo "$dir_watch" | cut -d'=' -f2| sed -e "s/\"//g" -e "s/,//g")
-    watch_list=("${watch_list[@]}" "${current_dir}")
-  done
-  # Force unique values in this array - not calculating for multiple directories
-  sorted_unique_dirs=$(echo "${watch_list[@]}" | tr ' ' '\n' | sort -u | tr '\n' ' ')
-  # calculate current directories to watch
+  while IFS= read -r dir_watch; do
+    current_dir=$(echo "$dir_watch" | cut -d'=' -f2 | sed -e 's/"//g' -e 's/,//g')
+    [[ -n "$current_dir" ]] && watch_list+=("$current_dir")
+  done < <(grep 'source="/' "$lsyncd_conf_file" | grep -ve '^[ ]*--' || true)
+  if [[ ${#watch_list[@]} -eq 0 ]]; then
+    echo "LSYNCD UNKNOWN: unable to determine watched directories from $lsyncd_conf_file."
+    exit 3
+  fi
+  mapfile -t sorted_unique_dirs < <(printf '%s\n' "${watch_list[@]}" | sort -u)
   current_directories_to_watch=0
-  for SOURCE in ${sorted_unique_dirs[@]}; do
-    current_directories_to_watch=$(echo ${current_directories_to_watch}+"$(find "${SOURCE}" -type d | wc -l | awk '{print $1}')" | bc -l)
+  for SOURCE in "${sorted_unique_dirs[@]}"; do
+    if [[ ! -d "$SOURCE" ]]; then
+      echo "LSYNCD UNKNOWN: watched source directory does not exist: $SOURCE"
+      exit 3
+    fi
+    dir_count=$(find "$SOURCE" -type d 2>/dev/null | wc -l | awk '{print $1}')
+    if ! [[ "$dir_count" =~ ^[0-9]+$ ]]; then
+      echo "LSYNCD UNKNOWN: failed counting directories under $SOURCE."
+      exit 3
+    fi
+    current_directories_to_watch=$((current_directories_to_watch + dir_count))
   done
-  #current_directories_to_watch=$(find ${SOURCE} -type d | wc -l | awk '{print $1}')
 fi
 
-# calculate percenentage of total
-current_percentage=$(echo "${current_directories_to_watch}/${current_inotify_watches}" | bc -l | awk '{printf "%f", $1*100}')
+# Calculate percentage of total
+current_percentage=$(awk -v cur="$current_directories_to_watch" -v max="$current_inotify_watches" 'BEGIN { printf "%.2f", (cur / max) * 100 }')
+pct_int=$(awk -v cur="$current_directories_to_watch" -v max="$current_inotify_watches" 'BEGIN { printf "%d", (cur / max) * 100 }')
+if [[ -z "$current_percentage" || ! "$pct_int" =~ ^[0-9]+$ ]]; then
+  echo "LSYNCD UNKNOWN: failed to calculate inotify watch percentage."
+  exit 3
+fi
 
-echo "${current_directories_to_watch} watched directories - ${current_inotify_watches} max inotify watches - ${current_percentage}% watches used"
+summary="${current_directories_to_watch} watched directories - ${current_inotify_watches} max inotify watches - ${current_percentage}% watches used"
+if [ "$pct_int" -ge 95 ]; then
+  echo "LSYNCD CRITICAL: ${summary}"
+  exit 2
+elif [ "$pct_int" -ge 80 ]; then
+  echo "LSYNCD WARNING: ${summary}"
+  exit 1
+fi
+echo "LSYNCD OK: ${summary}"
+exit 0

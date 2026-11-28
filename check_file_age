@@ -19,8 +19,18 @@ while getopts "f:w:c:" opt; do
   esac
 done
 
-if [[ -z "$FILE" || -z "$WARN" || -z "$CRIT" ]]; then
+if [[ -z "${FILE:-}" || -z "${WARN:-}" || -z "${CRIT:-}" ]]; then
   usage
+fi
+
+if ! [[ "$WARN" =~ ^[0-9]+$ && "$CRIT" =~ ^[0-9]+$ ]]; then
+  echo "UNKNOWN: Thresholds must be non-negative integers (warn='$WARN', crit='$CRIT')."
+  exit $UNKNOWN
+fi
+
+if [ "$CRIT" -lt "$WARN" ]; then
+  echo "UNKNOWN: Critical threshold ($CRIT) must be >= warning threshold ($WARN)."
+  exit $UNKNOWN
 fi
 
 if [[ ! -f "$FILE" ]]; then
@@ -29,9 +39,20 @@ if [[ ! -f "$FILE" ]]; then
 fi
 
 # Calculate file age in minutes
-CURRENT_TIME=$(date +%s)
-FILE_TIME=$(stat -c %Y "$FILE")
+if ! CURRENT_TIME=$(date +%s) || ! [[ "$CURRENT_TIME" =~ ^[0-9]+$ ]]; then
+  echo "UNKNOWN: Failed to determine current time."
+  exit $UNKNOWN
+fi
+if ! FILE_TIME=$(stat -c %Y -- "$FILE" 2>/dev/null) || ! [[ "$FILE_TIME" =~ ^[0-9]+$ ]]; then
+  echo "UNKNOWN: Failed to stat $FILE."
+  exit $UNKNOWN
+fi
+
 AGE_SECONDS=$((CURRENT_TIME - FILE_TIME))
+if [ "$AGE_SECONDS" -lt 0 ]; then
+  echo "UNKNOWN: $FILE has a future modification timestamp (${AGE_SECONDS}s)."
+  exit $UNKNOWN
+fi
 AGE_MINUTES=$((AGE_SECONDS / 60))
 
 # Threshold Comparison
