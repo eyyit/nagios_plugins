@@ -1,4 +1,5 @@
 #!/bin/bash
+set -o pipefail
 
 # lsyncd-status.sh
 # Rackspace Cloud Monitoring Plugin to verify the current return status of lsyncd.
@@ -55,7 +56,14 @@
 SERVICE="lsyncd"
 
 # Attempt to locate lsyncd configuration file
-if [ -e /etc/lsyncd.lua ]; then
+if [[ -n "${LSYNCD_CONF_FILE:-}" ]]; then
+  if [ -e "$LSYNCD_CONF_FILE" ]; then
+    lsyncd_conf_file="$LSYNCD_CONF_FILE"
+  else
+    echo "LSYNCD CRITICAL: not installed"
+    exit 2
+  fi
+elif [ -e /etc/lsyncd.lua ]; then
   lsyncd_conf_file="/etc/lsyncd.lua"
 elif [ -e /etc/lsyncd.conf ]; then
   lsyncd_conf_file="/etc/lsyncd.conf"
@@ -112,8 +120,7 @@ if ! [[ "$current_directories_to_watch" =~ ^[0-9]+$ ]]; then
       echo "LSYNCD UNKNOWN: watched source directory does not exist: $SOURCE"
       exit 3
     fi
-    dir_count=$(find "$SOURCE" -type d 2>/dev/null | wc -l | awk '{print $1}')
-    if ! [[ "$dir_count" =~ ^[0-9]+$ ]]; then
+    if ! dir_count=$(find "$SOURCE" -type d 2>/dev/null | wc -l | awk '{print $1}') || ! [[ "$dir_count" =~ ^[0-9]+$ ]]; then
       echo "LSYNCD UNKNOWN: failed counting directories under $SOURCE."
       exit 3
     fi

@@ -23,10 +23,28 @@ if [[ -z "${FILE:-}" || -z "${WARN:-}" || -z "${CRIT:-}" ]]; then
   usage
 fi
 
-if ! [[ "$WARN" =~ ^[0-9]+$ && "$CRIT" =~ ^[0-9]+$ ]]; then
-  echo "UNKNOWN: Thresholds must be non-negative integers (warn='$WARN', crit='$CRIT')."
+MAX_INT64="9223372036854775807"
+
+normalize_uint63() {
+  local val="$1"
+  [[ "$val" =~ ^[0-9]+$ ]] || return 1
+  val="${val#"${val%%[!0]*}"}"
+  val="${val:-0}"
+  if (( ${#val} > ${#MAX_INT64} )); then
+    return 1
+  fi
+  if (( ${#val} == ${#MAX_INT64} )) && [[ "$val" > "$MAX_INT64" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$val"
+}
+
+if ! WARN_NORM=$(LC_ALL=C normalize_uint63 "$WARN") || ! CRIT_NORM=$(LC_ALL=C normalize_uint63 "$CRIT"); then
+  echo "UNKNOWN: Thresholds must be non-negative 64-bit integers (warn='$WARN', crit='$CRIT')."
   exit $UNKNOWN
 fi
+WARN="$WARN_NORM"
+CRIT="$CRIT_NORM"
 
 if [ "$CRIT" -lt "$WARN" ]; then
   echo "UNKNOWN: Critical threshold ($CRIT) must be >= warning threshold ($WARN)."

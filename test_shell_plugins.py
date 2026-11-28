@@ -11,6 +11,8 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 CHECK_BORGBACKUP = str(HERE / 'check_borgbackup')
 CHECK_CARP = str(HERE / 'check_carp')
+CHECK_FILE_AGE = str(HERE / 'check_file_age')
+CHECK_LSYNCD = str(HERE / 'check_lsyncd')
 
 
 class TestCheckBorgbackup(unittest.TestCase):
@@ -170,6 +172,72 @@ class TestCheckCarp(unittest.TestCase):
                             capture_output=True, text=True, env=env, timeout=5)
       self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
       self.assertIn('CARP WARNING:', proc.stdout)
+
+
+class TestCheckFileAge(unittest.TestCase):
+
+  def test_oversized_int64_thresholds_return_unknown(self):
+    with tempfile.NamedTemporaryFile('w', delete=False) as fh:
+      self.addCleanup(pathlib.Path(fh.name).unlink, missing_ok=True)
+      fh.write('ok\n')
+    for warn, crit in (
+        ('999999999999999999999999', '999999999999999999999999'),
+        ('10', '9223372036854775808'),
+        ('9223372036854775808', '9223372036854775808'),
+    ):
+      proc = subprocess.run(
+          [CHECK_FILE_AGE, '-f', fh.name, '-w', warn, '-c', crit],
+          capture_output=True, text=True, timeout=5,
+      )
+      self.assertEqual(proc.returncode, 3, f'warn={warn} crit={crit}: {proc.stdout}{proc.stderr}')
+      self.assertIn('UNKNOWN:', proc.stdout)
+      self.assertNotIn('integer', proc.stderr.lower())
+
+  def test_max_int64_threshold_is_accepted(self):
+    with tempfile.NamedTemporaryFile('w', delete=False) as fh:
+      self.addCleanup(pathlib.Path(fh.name).unlink, missing_ok=True)
+      fh.write('ok\n')
+    proc = subprocess.run(
+        [CHECK_FILE_AGE, '-f', fh.name, '-w', '10', '-c', '9223372036854775807'],
+        capture_output=True, text=True, timeout=5,
+    )
+    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+    self.assertIn('OK:', proc.stdout)
+
+
+class TestCheckLsyncd(unittest.TestCase):
+
+  def _make_exec(self, tmp, name, content):
+    p = pathlib.Path(tmp) / name
+    p.write_text(content, encoding='utf-8')
+    p.chmod(p.stat().st_mode | stat.S_IXUSR)
+    return str(p)
+
+  def test_find_partial_output_failure_returns_unknown(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = pathlib.Path(tmp)
+      src_dir = tmp_path / 'watched'
+      src_dir.mkdir()
+      conf = tmp_path / 'lsyncd.conf'
+      conf.write_text(f'sync {{ default.rsync, source="{src_dir}" }}\n', encoding='utf-8')
+      fake_bin = tmp_path / 'bin'
+      fake_bin.mkdir()
+      self._make_exec(fake_bin, 'pgrep', '#!/bin/bash\necho 1234\n')
+      self._make_exec(fake_bin, 'sysctl', '#!/bin/bash\necho 8192\n')
+      # Simulate partial find output followed by permission error (exit 1)
+      self._make_exec(
+          fake_bin, 'find',
+          f'#!/bin/bash\necho "{src_dir}"\necho "find: permission denied" >&2\nexit 1\n',
+      )
+      env = os.environ.copy()
+      env['PATH'] = f'{fake_bin}:{env.get("PATH", "")}'
+      env['LSYNCD_CONF_FILE'] = str(conf)
+      proc = subprocess.run(
+          [CHECK_LSYNCD],
+          capture_output=True, text=True, env=env, timeout=5,
+      )
+      self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+      self.assertIn('LSYNCD UNKNOWN:', proc.stdout)
 
 
 if __name__ == '__main__':
