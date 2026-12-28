@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Nagios/NRPE plugin: verify weekly AI Memory agy model refresh status."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+OK = 0
+WARNING = 1
+CRITICAL = 2
+UNKNOWN = 3
+
+DEFAULT_STATUS_FILE = "/opt/repos/ai-memory/private/agy-bridge/refresh-status.json"
+DEFAULT_MAX_AGE_DAYS = 10.0
+
+
+def evaluate(
+    status_path: Path,
+    *,
+    max_age_days: float = DEFAULT_MAX_AGE_DAYS,
+    now: datetime | None = None,
+) -> tuple[int, str]:
+    now_dt = now or datetime.now(timezone.utc)
+    if not status_path.exists():
+        return (
+            WARNING,
+            f"AGY MODEL REFRESH WARNING: status file missing ({status_path}) | ok=0",
+        )
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return (
+            UNKNOWN,
+            f"AGY MODEL REFRESH UNKNOWN: unreadable status file ({exc})",
+        )
+
+    ts_raw = data.get("timestamp", "")
+    age_days: float | None = None
+    if ts_raw:
+        try:
+            ts = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            age_days = max(0.0, (now_dt - ts).total_seconds() / 86400.0)
+        except ValueError:
+            age_days = None
+
+    if not data.get("ok"):
+        err = " ".join(str(data.get("error") or "unknown error").split())[:220]
+        when = f" at {ts_raw}" if ts_raw else ""
+        return (
+            CRITICAL,
+            f"AGY MODEL REFRESH CRITICAL: failed{when}: {err} | ok=0",
+        )
+
+    model = str(data.get("model") or "unknown")
+    if age_days is None:
+        return (
+            WARNING,
+            f"AGY MODEL REFRESH WARNING: invalid timestamp ({ts_raw!r}) model={model} | ok=1",
+        )
+    if age_days > max_age_days:
+        return (
+            WARNING,
+            f"AGY MODEL REFRESH WARNING: stale ({age_days:.1f}d > {max_age_days:.1f}d) model={model} | ok=1 age_days={age_days:.2f}",
+        )
+
+    return (
+        OK,
+        f"AGY MODEL REFRESH OK: model={model} age={age_days:.2f}d | ok=1 age_days={age_days:.2f}",
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Check AI Memory agy model refresh status")
+    parser.add_argument("--status-file", default=DEFAULT_STATUS_FILE)
+    parser.add_argument("--max-age-days", type=float, default=DEFAULT_MAX_AGE_DAYS)
+    args = parser.parse_args(argv)
+    code, msg = evaluate(Path(args.status_file), max_age_days=args.max_age_days)
+    print(msg)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
